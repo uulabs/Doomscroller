@@ -50,7 +50,7 @@ platform serves at that moment.
 | Source | Discovery | Playback |
 | --- | --- | --- |
 | YouTube | search results for a subject (Shorts only unless landscape is allowed) | native stream via `youtubei.js` |
-| TikTok | sitemap / tag embeds | TikTok's own embeddable player |
+| TikTok | tag embeds | the clip's own file, played natively |
 | X | syndication timeline | direct mp4 |
 | PeerTube | Sepia Search + per-instance lookup | HLS via ExoPlayer |
 | Instagram | reel permalinks from a search index | media URL read from the embed, played natively |

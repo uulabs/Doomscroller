@@ -142,6 +142,8 @@ public class Main extends Activity {
     private float swapDirection = 1f;
     /** Geometry verdict of the item this discovery thread last resolved. */
     private final ThreadLocal<Boolean> lastLandscape = new ThreadLocal<Boolean>();
+    /** Cookie a just-resolved file must be fetched with. Empty for ordinary streams. */
+    private final ThreadLocal<String> lastStreamCookie = new ThreadLocal<String>();
     private GestureDetector gestures;
     private YoutubeResolver ytResolver;
     private InstagramResolver igResolver;
@@ -157,6 +159,8 @@ public class Main extends Activity {
         final boolean page;
         final boolean landscape;
         int navigation;
+        /** Sent back with the file. TikTok signs each file to one chain token. */
+        String cookie = "";
 
         Ready(Sources.Item item, String url, boolean page, boolean landscape) {
             this.item = item;
@@ -168,6 +172,7 @@ public class Main extends Activity {
 
     private static final class Slot {
         String url;
+        String cookie = "";    // required to fetch url, when the file is signed to one
         String title = "";     // what this clip is called, for repeat checking
         int navigation;
         long shownAt;
@@ -1529,6 +1534,8 @@ public class Main extends Activity {
                     continue;
                 }
                 Ready ready = new Ready(item, url, isPage(item), Boolean.TRUE.equals(lastLandscape.get()));
+                String cookie = lastStreamCookie.get();
+                ready.cookie = cookie == null ? "" : cookie;
                 ready.title = shownTitle == null ? "" : shownTitle;
                 return ready;
             }
@@ -1541,6 +1548,7 @@ public class Main extends Activity {
 
     /** Every source must yield a direct stream; anything else is dropped. */
     private String resolve(Sources.Item item) {
+        lastStreamCookie.set("");
         if (Sources.TIKTOK.equals(item.source)) {
             String spoken = Sources.tiktokCaptionLanguage(item.id);
             igTrace("tiktok " + item.id + " -> " + (spoken == null ? "none" : spoken) + " by "
@@ -1553,6 +1561,23 @@ public class Main extends Activity {
                 igTrace("skip tiktok unknown language");
                 return null;
             }
+            // The embed player is refused (its items API answers 403), so the
+            // file published on the video page is what actually plays.
+            String media = Sources.lastTiktokMedia;
+            String cookie = Sources.lastTiktokCookie;
+            if (media == null || media.isEmpty() || cookie == null || cookie.isEmpty()) {
+                igTrace("tiktok no stream " + item.id);
+                return null;
+            }
+            boolean wide = Sources.lastTiktokWidth > 0 && Sources.lastTiktokHeight > 0
+                    && Sources.lastTiktokWidth > Sources.lastTiktokHeight;
+            lastLandscape.set(wide);
+            if (wide && !Prefs.landscapeAllowed(this)) {
+                igTrace("skip tiktok landscape");
+                return null;
+            }
+            lastStreamCookie.set(cookie);
+            return media;
         }
         if ("xprobe".equals(item.kind)) {
             String media = Sources.xMedia(item.id);
@@ -1672,8 +1697,6 @@ public class Main extends Activity {
 
     /** YouTube plays in its own page; a bare stream URL is refused with 403. */
     private boolean isPage(Sources.Item item) {
-        // A provider's embeddable player is the only route for TikTok, which
-        // signs its stream URLs. Everything else plays a resolved stream.
         return "frame".equals(item.kind);
     }
 
@@ -2064,6 +2087,7 @@ public class Main extends Activity {
         slot.title = r.title == null ? "" : r.title;
         slot.navigation = r.navigation;
         slot.url = r.url;
+        slot.cookie = r.cookie == null ? "" : r.cookie;
         if (r.page) {
             WebView w = new WebView(this);
             WebSettings st = w.getSettings();
@@ -2141,7 +2165,8 @@ public class Main extends Activity {
                         .setReadTimeoutMs(15000);
         // YouTube's stream host validates the session and referrer that produced
         // the URL. Sending those to another provider's CDN is what made X
-        // answer 403, so they are attached only for YouTube streams.
+        // answer 403, so they are attached only for YouTube streams. TikTok's
+        // file is signed to a different cookie, attached on its own below.
         String host = r.url == null ? "" : r.url;
         boolean youtubeStream = host.contains("googlevideo.com")
                 || host.contains("youtube.com");
@@ -2154,6 +2179,13 @@ public class Main extends Activity {
             }
             extra.put("Referer", "https://www.youtube.com/");
             extra.put("Origin", "https://www.youtube.com");
+            http.setDefaultRequestProperties(extra);
+        } else if (host.contains("tiktok.com") && r.cookie != null && !r.cookie.isEmpty()) {
+            // The file is signed to the cookie set by the video page that
+            // published it. A request without that cookie is refused.
+            java.util.Map<String, String> extra = new java.util.HashMap<String, String>();
+            extra.put("Cookie", "tt_chain_token=" + r.cookie);
+            extra.put("Referer", "https://www.tiktok.com/");
             http.setDefaultRequestProperties(extra);
         }
         slot.player = new ExoPlayer.Builder(this)
@@ -2613,7 +2645,9 @@ public class Main extends Activity {
         if (old != null) {
             if (!old.rejected) {
                 ArrayDeque<Ready> destination = active.navigation < 0 ? forward : history;
-                destination.push(new Ready(old.item, old.url, old.web != null, false));
+                Ready remembered = new Ready(old.item, old.url, old.web != null, false);
+                remembered.cookie = old.cookie;
+                destination.push(remembered);
                 if (destination.size() > 100) destination.removeLast();
             }
             if (history.size() > 100) {
@@ -2728,6 +2762,7 @@ public class Main extends Activity {
             handler.removeCallbacksAndMessages(pending);
             // Preserve the unused discovery clip while retracing history.
             Ready parked = new Ready(pending.item, pending.url, pending.web != null, false);
+            parked.cookie = pending.cookie;
             synchronized (ready) { ready.addFirst(parked); }
             if (pending.player != null) pending.player.release();
             if (pending.web != null) silenceAndDestroy(pending.web);

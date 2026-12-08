@@ -233,8 +233,27 @@ public final class Sources {
     private static final String UI_MOBILE_UA = "Mozilla/5.0 (Linux; Android 15; Pixel 8) "
             + "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Mobile Safari/537.36";
 
+    /** A page body plus the chain-token cookie that page set, if it set one. */
+    private static final class Fetched {
+        final String body;
+        final String chainToken;
+
+        Fetched(String body, String chainToken) {
+            this.body = body == null ? "" : body;
+            this.chainToken = chainToken == null ? "" : chainToken;
+        }
+    }
+
     /** Some pages refuse the desktop agent the rest of discovery uses. */
     private static String getAs(String url, String ua) throws IOException {
+        return fetchAs(url, ua).body;
+    }
+
+    /**
+     * Same read as {@link #getAs}, also keeping {@code tt_chain_token}. TikTok's
+     * video file is signed to that cookie and answers 403 without it.
+     */
+    private static Fetched fetchAs(String url, String ua) throws IOException {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         c.setConnectTimeout(12000);
         c.setReadTimeout(20000);
@@ -244,9 +263,11 @@ public final class Sources {
         c.setRequestProperty("Accept-Encoding", "gzip");
         c.setInstanceFollowRedirects(true);
         int code = c.getResponseCode();
+        String token = chainToken(c);
         InputStream in = code >= 400 ? c.getErrorStream() : c.getInputStream();
         if (in == null) {
-            return "";
+            c.disconnect();
+            return new Fetched("", token);
         }
         if ("gzip".equalsIgnoreCase(c.getContentEncoding())) {
             in = new java.util.zip.GZIPInputStream(in);
@@ -259,7 +280,34 @@ public final class Sources {
         }
         in.close();
         c.disconnect();
-        return out.toString("UTF-8");
+        return new Fetched(out.toString("UTF-8"), token);
+    }
+
+    /** The value of one named cookie in a Set-Cookie header, or empty. */
+    static String cookieValue(String header, String name) {
+        if (header == null || name == null) return "";
+        String prefix = name + "=";
+        int at = header.indexOf(prefix);
+        if (at < 0) return "";
+        int from = at + prefix.length();
+        int to = header.indexOf(';', from);
+        return (to < 0 ? header.substring(from) : header.substring(from, to)).trim();
+    }
+
+    private static String chainToken(HttpURLConnection c) {
+        // One status line, then every header. Set-Cookie arrives once per cookie,
+        // and reading them by index is what keeps all of them on Android.
+        for (int i = 0; ; i++) {
+            String key = c.getHeaderFieldKey(i);
+            String value = c.getHeaderField(i);
+            if (key == null && value == null) {
+                return "";
+            }
+            if (key != null && key.equalsIgnoreCase("Set-Cookie")) {
+                String token = cookieValue(value, "tt_chain_token");
+                if (!token.isEmpty()) return token;
+            }
+        }
     }
 
     private static String get(String url, String cookie) throws IOException {
@@ -778,6 +826,16 @@ public final class Sources {
 
     /** Where the last TikTok verdict came from: asr, caption, country or none. */
     public static volatile String lastTiktokSignal = "none";
+    /** Playable file from the last TikTok page, empty when the page had none. */
+    public static volatile String lastTiktokMedia = "";
+    /** Pixel size of that file; zero when the page did not say. */
+    public static volatile int lastTiktokWidth;
+    public static volatile int lastTiktokHeight;
+    /**
+     * Cookie the video file is signed to. The player must send it back as
+     * {@code tt_chain_token}; the file answers 403 without that exact value.
+     */
+    public static volatile String lastTiktokCookie = "";
 
     /**
      * Three signals, strongest first. TikTok's own speech recognition names
@@ -786,12 +844,20 @@ public final class Sources {
      * in stands in for the language, which skips some English clips made
      * abroad but stops far more foreign ones. A clip whose language is not
      * one the app offers is reported as OTHER so it is never chosen.
+     * The same page carries the playable file, so that address and its cookie
+     * are kept alongside the language.
      */
     public static String tiktokCaptionLanguage(String id) {
         lastCaption = "";
         lastTiktokSignal = "none";
+        lastTiktokMedia = "";
+        lastTiktokWidth = 0;
+        lastTiktokHeight = 0;
+        lastTiktokCookie = "";
         try {
-            String html = getAs("https://www.tiktok.com/@x/video/" + id, UI_MOBILE_UA);
+            Fetched page = fetchAs("https://www.tiktok.com/@x/video/" + id, UI_MOBILE_UA);
+            String html = page.body;
+            lastTiktokCookie = page.chainToken;
             lastCaptionNote = "bytes=" + html.length();
             // The page escapes its own JSON, so quotes arrive as \" and the
             // slashes as \/. Normalise first, then read the fields directly.
@@ -809,6 +875,17 @@ public final class Sources {
                     lastCaption = jsonText(h.substring(from, Math.min(to, from + 400)));
                 }
             }
+            if (anchor >= 0) {
+                lastTiktokMedia = tiktokPlayUrl(h, anchor);
+                int playAt = h.indexOf("\"playAddr\":\"", anchor);
+                if (playAt > anchor) {
+                    lastTiktokWidth = jsonIntBefore(h, playAt, "width");
+                    lastTiktokHeight = jsonIntBefore(h, playAt, "height");
+                }
+            }
+            lastCaptionNote += " play=" + lastTiktokMedia.length()
+                    + (lastTiktokCookie.isEmpty() ? " nocookie" : " cookie")
+                    + " " + lastTiktokWidth + "x" + lastTiktokHeight;
             String asr = tiktokAsrLanguage(h, anchor < 0 ? 0 : anchor);
             if (asr != null) {
                 lastTiktokSignal = "asr";
@@ -834,6 +911,58 @@ public final class Sources {
         } catch (Exception e) {
             lastCaptionNote = "err " + e.getClass().getSimpleName();
             return null;
+        }
+    }
+
+    /**
+     * The file address in this clip's own record. It sits just after the video
+     * object's size. The record repeats its own id inside {@code video}; a
+     * different long id before any address means this clip has no file of its
+     * own (a photo post, for instance) and the later address belongs to
+     * whatever comes next.
+     */
+    static String tiktokPlayUrl(String h, int anchor) {
+        int at = h.indexOf("\"playAddr\":\"", anchor);
+        if (at < 0 || at > anchor + 100000) return "";
+        String own = quotedValue(h, anchor + 5);
+        int scan = anchor + 6;
+        while (scan < at) {
+            int other = h.indexOf("\"id\":\"", scan);
+            if (other < 0 || other >= at) break;
+            String id = quotedValue(h, other + 5);
+            if (id.length() >= 15 && digitsOnly(id) && !id.equals(own)) return "";
+            scan = other + 6;
+        }
+        String url = jsonText(quotedValue(h, at + 11));
+        return url.startsWith("https://") ? url : "";
+    }
+
+    /** The JSON string that opens at {@code quote}, the index of its opening quote. */
+    static String quotedValue(String h, int quote) {
+        if (quote < 0 || quote >= h.length() || h.charAt(quote) != '"') return "";
+        int end = h.indexOf('"', quote + 1);
+        return end < 0 ? "" : h.substring(quote + 1, end);
+    }
+
+    private static boolean digitsOnly(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            if (!Character.isDigit(s.charAt(i))) return false;
+        }
+        return !s.isEmpty();
+    }
+
+    /** The last integer field of this name in the few kilobytes before {@code at}. */
+    static int jsonIntBefore(String h, int at, String key) {
+        int found = h.lastIndexOf("\"" + key + "\":", at);
+        if (found < 0 || found < at - 8000) return 0;
+        int from = found + key.length() + 3;
+        int to = from;
+        while (to < h.length() && to < from + 6 && Character.isDigit(h.charAt(to))) to++;
+        if (to == from) return 0;
+        try {
+            return Integer.parseInt(h.substring(from, to));
+        } catch (NumberFormatException e) {
+            return 0;
         }
     }
 
@@ -1084,9 +1213,10 @@ public final class Sources {
                 continue;
             }
             String caption = captions.get(id);
-            out.add(new Item(TIKTOK, id, caption == null ? "" : caption, "frame",
-                    "https://www.tiktok.com/player/v1/" + id
-                            + "?autoplay=1&loop=0&controls=0&music_info=0&description=0", 0, 0));
+            // The embed player now asks /player/api/v1/items and is refused, so the
+            // clip is played from the file on its own video page instead.
+            out.add(new Item(TIKTOK, id, caption == null ? "" : caption, "ttprobe",
+                    "https://www.tiktok.com/@x/video/" + id, 0, 0));
         }
         // No sitemap fallback: that list is a fixed set of a few hundred videos,
         // so using it when the tag pages are throttled turns an endless feed into
@@ -1117,9 +1247,8 @@ public final class Sources {
             if (!seen.add(id)) {
                 continue;
             }
-            out.add(new Item(TIKTOK, id, "", "frame",
-                    "https://www.tiktok.com/player/v1/" + id
-                            + "?autoplay=1&loop=0&controls=0&music_info=0&description=0", 0, 0));
+            out.add(new Item(TIKTOK, id, "", "ttprobe",
+                    "https://www.tiktok.com/@x/video/" + id, 0, 0));
         }
         Collections.shuffle(out, PICK);
         return out;
